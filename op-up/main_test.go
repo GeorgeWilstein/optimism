@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sync"
@@ -13,7 +16,10 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-devstack/sysgo"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,6 +90,12 @@ func TestSmokeInteropRequiresRPCFlags(t *testing.T) {
 
 func TestLocalEndpointsUseRandomPortsByDefault(t *testing.T) {
 	devnet := &runningDevnet{
+		L1CL: &devnetEndpoint{
+			Name:      "L1 Beacon",
+			Layer:     "HTTP",
+			ChainID:   eth.ChainIDFromUInt64(900),
+			DirectURL: "http://127.0.0.1:12345",
+		},
 		L2ELs: []*devnetEndpoint{{
 			Name:    "L2",
 			Layer:   "EL",
@@ -99,13 +111,64 @@ func TestLocalEndpointsUseRandomPortsByDefault(t *testing.T) {
 	endpoints, err := devnet.localEndpoints()
 	require.NoError(t, err)
 	defer closeLocalEndpointListeners(endpoints)
-	require.Len(t, endpoints, 2)
+	require.Len(t, endpoints, 3)
 
 	for _, endpoint := range endpoints {
+		if endpoint.DirectURL != "" {
+			require.Nil(t, endpoint.Listener)
+			require.Equal(t, endpoint.DirectURL, endpoint.LocalURL)
+			continue
+		}
 		boundPort := uint(endpoint.Listener.Addr().(*net.TCPAddr).Port)
 		require.NotZero(t, boundPort)
 		require.Equal(t, localURL(boundPort), endpoint.LocalURL)
 	}
+}
+
+func TestExportDevnetConfigsWritesStandardFiles(t *testing.T) {
+	tempRoot := t.TempDir()
+	generatedDir := filepath.Join(tempRoot, "op-up-interop-l2-el-sequencer-901-123")
+	require.NoError(t, os.MkdirAll(generatedDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(generatedDir, "genesis.json"), []byte(`{"config":{"chainId":901}}`), 0o600))
+
+	cfg := opUpConfig{Dir: t.TempDir()}
+	spec := &devnetPreset{Name: "interop"}
+	devnet := &runningDevnet{
+		ExportDepset: true,
+		Contracts: []*contractSet{{
+			Network: "L2A",
+			ChainID: eth.ChainIDFromUInt64(901),
+			Contracts: []contractAddress{{
+				Name:    "OptimismPortalProxy",
+				Address: common.HexToAddress("0x1234"),
+			}},
+		}},
+	}
+	endpoints := []*localEndpoint{{
+		devnetEndpoint: &devnetEndpoint{
+			Name:    "L2A CL",
+			Layer:   "CL",
+			ChainID: eth.ChainIDFromUInt64(901),
+			RPC:     staticRawRPC{raw: json.RawMessage(`{"dependencies":{"901":{}}}`)},
+		},
+		LocalURL: "http://localhost:12345",
+	}}
+
+	export, err := exportDevnetConfigs(context.Background(), cfg, spec, tempRoot, devnet, endpoints)
+	require.NoError(t, err)
+	require.Contains(t, export.Dir, filepath.Join(cfg.Dir, "configs", "op-up-interop-"))
+	require.FileExists(t, filepath.Join(export.Dir, "manifest.json"))
+	require.FileExists(t, filepath.Join(export.Dir, "endpoints.json"))
+	require.FileExists(t, filepath.Join(export.Dir, "contracts.json"))
+	require.FileExists(t, filepath.Join(export.Dir, "depset.json"))
+	require.FileExists(t, filepath.Join(export.Dir, "generated", "op-up-interop-l2-el-sequencer-901-123", "genesis.json"))
+
+	var manifest configExportManifest
+	manifestData, err := os.ReadFile(filepath.Join(export.Dir, "manifest.json"))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(manifestData, &manifest))
+	require.Equal(t, "interop", manifest.Preset)
+	require.Contains(t, manifest.Files, configExportFile{Path: "depset.json", Kind: "dependency-set", Source: "optimism_dependencySet"})
 }
 
 func TestRun(t *testing.T) {
@@ -174,4 +237,30 @@ func firstL2ELURL(output string) string {
 		return ""
 	}
 	return match[1]
+}
+
+type staticRawRPC struct {
+	raw json.RawMessage
+}
+
+func (s staticRawRPC) Close() {}
+
+func (s staticRawRPC) CallContext(_ context.Context, result any, method string, _ ...any) error {
+	if method != "optimism_dependencySet" {
+		return errors.New("unexpected method")
+	}
+	out, ok := result.(*json.RawMessage)
+	if !ok {
+		return errors.New("unexpected result type")
+	}
+	*out = append((*out)[:0], s.raw...)
+	return nil
+}
+
+func (s staticRawRPC) BatchCallContext(context.Context, []rpc.BatchElem) error {
+	return errors.New("unexpected batch call")
+}
+
+func (s staticRawRPC) Subscribe(context.Context, string, any, ...any) (ethereum.Subscription, error) {
+	return nil, errors.New("unexpected subscription")
 }

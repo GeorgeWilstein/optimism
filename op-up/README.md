@@ -24,6 +24,7 @@ When the devnet is ready, `op-up` prints:
 - stable service RPC ports for L1/L2 EL nodes and L2 CL/rollup nodes
 - a prefunded dev account and private key
 - deployed L1 contract addresses for each L2, including `OptimismPortalProxy`, `SystemConfigProxy`, `L1StandardBridgeProxy`, and `DisputeGameFactoryProxy`
+- a config export directory under `~/.op-up/configs/` with endpoint, contract, rollup, dependency-set, and generated JSON config files when available
 
 Press `Ctrl+C` to stop the devnet and clean up resources.
 

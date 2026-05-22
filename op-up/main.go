@@ -125,7 +125,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		return runOpUp(cliCtx.Context, cliCtx.App.ErrWriter, cfg)
+		return runOpUp(cliCtx.Context, cliCtx.App.Writer, cliCtx.App.ErrWriter, cfg)
 	}
 	app.Commands = []*cli.Command{
 		upCommand(),
@@ -158,7 +158,7 @@ func upCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
-			return runOpUp(cliCtx.Context, cliCtx.App.ErrWriter, cfg)
+			return runOpUp(cliCtx.Context, cliCtx.App.Writer, cliCtx.App.ErrWriter, cfg)
 		},
 	}
 }
@@ -240,7 +240,7 @@ func cliIsSet(cliCtx *cli.Context, name string) bool {
 	return false
 }
 
-func runOpUp(ctx context.Context, stderr io.Writer, cfg opUpConfig) error {
+func runOpUp(ctx context.Context, stdout io.Writer, stderr io.Writer, cfg opUpConfig) error {
 	fmt.Fprintf(stderr, "%s\n", asciiArt)
 
 	spec, err := resolvePreset(cfg.Preset)
@@ -276,7 +276,7 @@ func runOpUp(ctx context.Context, stderr io.Writer, cfg opUpConfig) error {
 	if err != nil {
 		return err
 	}
-	if err := runSelectedDevnet(ctx, stderr, cfg, spec, devnet); err != nil {
+	if err := runSelectedDevnet(ctx, stdout, stderr, cfg, spec, tempRoot, devnet); err != nil {
 		return err
 	}
 	fmt.Fprintf(stderr, "\nPlease consider filling out this survey to influence future development: https://www.surveymonkey.com/r/JTGHFK3\n")
