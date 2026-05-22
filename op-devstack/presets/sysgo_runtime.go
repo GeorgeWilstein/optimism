@@ -126,7 +126,7 @@ func newSupernodeFrontend(t devtest.T, name string, userRPC string) *supernodeFr
 	rpcCl, err := client.NewRPC(t.Ctx(), t.Logger(), userRPC, client.WithLazyDial())
 	t.Require().NoError(err)
 	t.Cleanup(rpcCl.Close)
-	return newPresetSupernode(t, name, rpcCl)
+	return newPresetSupernode(t, name, userRPC, rpcCl)
 }
 
 func newConductorFrontend(t devtest.T, name string, chainID eth.ChainID, rpcEndpoint string) *conductorFrontend {

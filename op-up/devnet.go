@@ -364,6 +364,9 @@ func buildInteropDevnet(t *testingT) (*runningDevnet, error) {
 		L1EL:  l1ELEndpoint("L1", sys.L1EL),
 		L2ELs: []*devnetEndpoint{l2ELEndpoint("L2A", sys.L2ELA), l2ELEndpoint("L2B", sys.L2ELB)},
 		L2CLs: []*devnetEndpoint{l2CLEndpoint("L2A CL", sys.L2ACL), l2CLEndpoint("L2B CL", sys.L2BCL)},
+		Services: []*devnetEndpoint{
+			supernodeEndpoint("Supernode", sys.Supernode),
+		},
 		Contracts: []*contractSet{
 			contractsForL2("L2A", sys.L2A),
 			contractsForL2("L2B", sys.L2B),
@@ -543,6 +546,15 @@ func l2CLEndpoint(name string, node *dsl.L2CLNode) *devnetEndpoint {
 		Layer:   "CL",
 		ChainID: node.ChainID(),
 		RPC:     node.Escape().ClientRPC(),
+	}
+}
+
+func supernodeEndpoint(name string, node *dsl.Supernode) *devnetEndpoint {
+	return &devnetEndpoint{
+		Name:       name,
+		Layer:      "RPC",
+		ChainLabel: "shared",
+		RPC:        node.ClientRPC(),
 	}
 }
 
