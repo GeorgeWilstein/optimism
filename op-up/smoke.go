@@ -43,13 +43,11 @@ var (
 		Name:    "l2a-rpc",
 		Usage:   "RPC URL for chain A.",
 		EnvVars: opservice.PrefixEnvVar(envPrefix, "SMOKE_L2A_RPC"),
-		Value:   "http://localhost:8545",
 	}
 	smokeL2BURLFlag = &cli.StringFlag{
 		Name:    "l2b-rpc",
 		Usage:   "RPC URL for chain B.",
 		EnvVars: opservice.PrefixEnvVar(envPrefix, "SMOKE_L2B_RPC"),
-		Value:   "http://localhost:8546",
 	}
 	smokePrivateKeyFlag = &cli.StringFlag{
 		Name:    "private-key",
@@ -339,6 +337,10 @@ func withSmokeEnv(cliCtx *cli.Context, name string, fn func(env *smokeEnv) error
 
 	fmt.Fprintf(stderr, "%s\n", asciiArt)
 	fmt.Fprintf(stderr, "\nSmoke: %s\n\n", name)
+
+	if l2AURL == "" || l2BURL == "" {
+		return fmt.Errorf("provide --l2a-rpc and --l2b-rpc from the printed op-up endpoints")
+	}
 
 	env, cleanup, err := newSmokeEnv(ctx, stderr, l2AURL, l2BURL, privateKey)
 	if err != nil {

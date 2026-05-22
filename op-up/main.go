@@ -1,30 +1,31 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
-	"github.com/ethereum-optimism/optimism/op-devstack/dsl"
 	"github.com/ethereum-optimism/optimism/op-devstack/presets"
 	opservice "github.com/ethereum-optimism/optimism/op-service"
 	"github.com/ethereum-optimism/optimism/op-service/cliapp"
 	"github.com/ethereum-optimism/optimism/op-service/client"
-	"github.com/ethereum-optimism/optimism/op-service/eth"
 	oplog "github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/log/logfilter"
 	"github.com/ethereum-optimism/optimism/op-service/testreq"
@@ -64,10 +65,32 @@ var (
 			return filepath.Join(parentDir, ".op-up")
 		}(),
 	}
+	presetFlag = &cli.StringFlag{
+		Name:    "preset",
+		Aliases: []string{"p"},
+		Usage:   "devnet preset to start. Run `op-up presets` to list available presets.",
+		EnvVars: opservice.PrefixEnvVar(envPrefix, "PRESET"),
+		Value:   defaultPresetName,
+	}
 	interopFlag = &cli.BoolFlag{
 		Name:    "interop",
-		Usage:   "start a 2-chain interop devnet backed by op-supernode.",
+		Usage:   "alias for --preset interop.",
 		EnvVars: opservice.PrefixEnvVar(envPrefix, "INTEROP"),
+	}
+	l2ELKindFlag = &cli.StringFlag{
+		Name:    "l2-el-kind",
+		Usage:   "override the L2 EL implementation: op-reth, op-reth-proof-v2, or op-geth.",
+		EnvVars: opservice.PrefixEnvVar(envPrefix, "L2_EL_KIND"),
+	}
+	l2CLKindFlag = &cli.StringFlag{
+		Name:    "l2-cl-kind",
+		Usage:   "override the L2 CL implementation: op-node or kona-node.",
+		EnvVars: opservice.PrefixEnvVar(envPrefix, "L2_CL_KIND"),
+	}
+	metricsFlag = &cli.BoolFlag{
+		Name:    "metrics",
+		Usage:   "enable sysgo metrics and dashboards for supported components.",
+		EnvVars: opservice.PrefixEnvVar(envPrefix, "METRICS"),
 	}
 )
 
@@ -86,8 +109,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	app.ErrWriter = stderr
 	app.Version = opservice.FormatVersion(Version, GitCommit, GitDate, VersionMeta)
 	app.Name = "op-up"
-	app.Usage = "deploys an in-memory OP Stack devnet."
-	app.Flags = cliapp.ProtectFlags([]cli.Flag{dirFlag, interopFlag})
+	app.Usage = "starts op-devstack devnet presets with printed local RPC endpoints."
+	app.Flags = opUpFlags()
 	// The default OnUsageError behavior will print the error twice: once in the cli package and
 	// once in our main function.
 	// The function below prints help and returns the error for further handling/error messages.
@@ -98,45 +121,163 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	app.Action = func(cliCtx *cli.Context) error {
-		return runOpUp(cliCtx.Context, cliCtx.App.ErrWriter, cliCtx.String(dirFlag.Name), cliCtx.Bool(interopFlag.Name))
+		cfg, err := opUpConfigFromCLI(cliCtx)
+		if err != nil {
+			return err
+		}
+		return runOpUp(cliCtx.Context, cliCtx.App.ErrWriter, cfg)
 	}
 	app.Commands = []*cli.Command{
+		upCommand(),
+		presetsCommand(),
 		smokeCommand(),
 	}
 	return app.RunContext(ctx, args)
 }
 
-func runOpUp(ctx context.Context, stderr io.Writer, opUpDir string, interop bool) error {
+func opUpFlags() []cli.Flag {
+	return cliapp.ProtectFlags([]cli.Flag{
+		dirFlag,
+		presetFlag,
+		interopFlag,
+		l2ELKindFlag,
+		l2CLKindFlag,
+		metricsFlag,
+	})
+}
+
+func upCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "up",
+		Aliases:   []string{"run", "deploy"},
+		Usage:     "start a devnet preset",
+		ArgsUsage: "[preset]",
+		Flags:     opUpFlags(),
+		Action: func(cliCtx *cli.Context) error {
+			cfg, err := opUpConfigFromCLI(cliCtx)
+			if err != nil {
+				return err
+			}
+			return runOpUp(cliCtx.Context, cliCtx.App.ErrWriter, cfg)
+		},
+	}
+}
+
+func presetsCommand() *cli.Command {
+	return &cli.Command{
+		Name:    "presets",
+		Aliases: []string{"list"},
+		Usage:   "list available devnet presets",
+		Action: func(cliCtx *cli.Context) error {
+			return printPresetList(cliCtx.App.Writer)
+		},
+	}
+}
+
+func opUpConfigFromCLI(cliCtx *cli.Context) (opUpConfig, error) {
+	cfg := opUpConfig{
+		Dir:           cliPath(cliCtx, dirFlag.Name),
+		Preset:        cliString(cliCtx, presetFlag.Name),
+		LegacyInterop: cliBool(cliCtx, interopFlag.Name),
+		L2ELKind:      normalizePresetName(cliString(cliCtx, l2ELKindFlag.Name)),
+		L2CLKind:      normalizePresetName(cliString(cliCtx, l2CLKindFlag.Name)),
+		Metrics:       cliBool(cliCtx, metricsFlag.Name),
+	}
+	if cliCtx.NArg() > 1 {
+		return cfg, fmt.Errorf("expected at most one preset argument, got %d", cliCtx.NArg())
+	}
+	if cliCtx.NArg() == 1 {
+		if cliIsSet(cliCtx, presetFlag.Name) {
+			return cfg, fmt.Errorf("provide a preset either as an argument or with --preset, not both")
+		}
+		cfg.Preset = cliCtx.Args().First()
+	}
+	if cfg.LegacyInterop {
+		if cliCtx.NArg() == 1 && normalizePresetName(cliCtx.Args().First()) != "interop" {
+			return cfg, fmt.Errorf("--interop cannot be combined with preset argument %s", cliCtx.Args().First())
+		}
+		if cliIsSet(cliCtx, presetFlag.Name) && normalizePresetName(cfg.Preset) != defaultPresetName && normalizePresetName(cfg.Preset) != "interop" {
+			return cfg, fmt.Errorf("--interop cannot be combined with --preset %s", cfg.Preset)
+		}
+		cfg.Preset = "interop"
+	}
+	return cfg, nil
+}
+
+func cliString(cliCtx *cli.Context, name string) string {
+	for _, ctx := range cliCtx.Lineage() {
+		if ctx.IsSet(name) {
+			return ctx.String(name)
+		}
+	}
+	return cliCtx.String(name)
+}
+
+func cliPath(cliCtx *cli.Context, name string) string {
+	for _, ctx := range cliCtx.Lineage() {
+		if ctx.IsSet(name) {
+			return ctx.Path(name)
+		}
+	}
+	return cliCtx.Path(name)
+}
+
+func cliBool(cliCtx *cli.Context, name string) bool {
+	for _, ctx := range cliCtx.Lineage() {
+		if ctx.IsSet(name) {
+			return ctx.Bool(name)
+		}
+	}
+	return cliCtx.Bool(name)
+}
+
+func cliIsSet(cliCtx *cli.Context, name string) bool {
+	for _, ctx := range cliCtx.Lineage() {
+		if ctx.IsSet(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func runOpUp(ctx context.Context, stderr io.Writer, cfg opUpConfig) error {
 	fmt.Fprintf(stderr, "%s\n", asciiArt)
 
-	if err := os.MkdirAll(opUpDir, 0o755); err != nil {
+	spec, err := resolvePreset(cfg.Preset)
+	if err != nil {
+		return err
+	}
+	restoreEnv, err := applyRuntimeOverrides(cfg)
+	if err != nil {
+		return err
+	}
+	defer restoreEnv()
+	logRuntimeOverrides(stderr, cfg)
+
+	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return fmt.Errorf("create the op-up dir: %w", err)
 	}
-	tempRoot := filepath.Join(opUpDir, "tmp")
-	if err := os.MkdirAll(tempRoot, 0o755); err != nil {
+	if err := os.Chmod(cfg.Dir, 0o700); err != nil {
+		return fmt.Errorf("restrict the op-up dir: %w", err)
+	}
+	tempRoot := filepath.Join(cfg.Dir, "tmp")
+	if err := os.MkdirAll(tempRoot, 0o700); err != nil {
 		return fmt.Errorf("create the op-up temp dir: %w", err)
+	}
+	if err := os.Chmod(tempRoot, 0o700); err != nil {
+		return fmt.Errorf("restrict the op-up temp dir: %w", err)
 	}
 
 	devtest.RootContext = ctx
-	t := newTestingT(ctx, stderr, tempRoot)
+	t := newTestingT(ctx, stderr, tempRoot, fmt.Sprintf("op-up-%s", spec.Name))
 	defer t.doCleanup()
 
-	if interop {
-		sys, err := newSupernodeInteropSystem(t)
-		if err != nil {
-			return err
-		}
-		if err := runSupernodeSystem(ctx, stderr, sys); err != nil {
-			return err
-		}
-	} else {
-		sys, err := newMinimalSystem(t)
-		if err != nil {
-			return err
-		}
-		if err := runSystem(ctx, stderr, sys); err != nil {
-			return err
-		}
+	devnet, err := spec.Build(t)
+	if err != nil {
+		return err
+	}
+	if err := runSelectedDevnet(ctx, stderr, cfg, spec, devnet); err != nil {
+		return err
 	}
 	fmt.Fprintf(stderr, "\nPlease consider filling out this survey to influence future development: https://www.surveymonkey.com/r/JTGHFK3\n")
 	return nil
@@ -178,62 +319,9 @@ func newSupernodeInteropSystem(t *testingT) (sys *presets.TwoL2SupernodeInterop,
 			panic(recovered)
 		}
 	}()
-	// Use a small activation delay so that interop bridge contracts
-	// (SuperchainETHBridge, ETHLiquidity) get properly initialized.
-	const interopDelay = uint64(2)
-	return presets.NewTwoL2SupernodeInterop(t, interopDelay,
-		presets.WithSuggestedInteropActivationOffset(interopDelay),
+	return presets.NewTwoL2SupernodeInterop(t, defaultInteropActivationSecs,
+		presets.WithSuggestedInteropActivationOffset(defaultInteropActivationSecs),
 	), nil
-}
-
-func runSystem(ctx context.Context, stderr io.Writer, sys *presets.Minimal) error {
-	if err := printAccountInfo(stderr); err != nil {
-		return err
-	}
-	fmt.Fprintf(stderr, "EL Node URL: %s\n", "http://localhost:8545")
-
-	elNode := sys.L2EL
-	go logBlocks(ctx, stderr, "L2", elNode)
-
-	// Proxy L2 EL requests.
-	go func() {
-		if err := proxyEL(ctx, stderr, "localhost:8545", elNode.Escape().L2EthClient().RPC()); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(stderr, "error: %v", err)
-		}
-	}()
-
-	<-ctx.Done()
-
-	return nil
-}
-
-func runSupernodeSystem(ctx context.Context, stderr io.Writer, sys *presets.TwoL2SupernodeInterop) error {
-	if err := printAccountInfo(stderr); err != nil {
-		return err
-	}
-	fmt.Fprintf(stderr, "L2A Chain ID: %s\n", sys.L2A.ChainID())
-	fmt.Fprintf(stderr, "L2A EL Node URL: %s\n", "http://localhost:8545")
-	fmt.Fprintf(stderr, "L2B Chain ID: %s\n", sys.L2B.ChainID())
-	fmt.Fprintf(stderr, "L2B EL Node URL: %s\n", "http://localhost:8546")
-
-	go logBlocks(ctx, stderr, "L2A", sys.L2ELA)
-	go logBlocks(ctx, stderr, "L2B", sys.L2ELB)
-	go logInterop(ctx, stderr, sys)
-
-	go func() {
-		if err := proxyEL(ctx, stderr, "localhost:8545", sys.L2ELA.Escape().L2EthClient().RPC()); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(stderr, "error: %v", err)
-		}
-	}()
-	go func() {
-		if err := proxyEL(ctx, stderr, "localhost:8546", sys.L2ELB.Escape().L2EthClient().RPC()); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(stderr, "error: %v", err)
-		}
-	}()
-
-	<-ctx.Done()
-
-	return nil
 }
 
 func printAccountInfo(stderr io.Writer) error {
@@ -319,131 +407,38 @@ func logInterop(ctx context.Context, stderr io.Writer, sys *presets.TwoL2Superno
 	}
 }
 
-func logBlocks(ctx context.Context, stderr io.Writer, name string, elNode *dsl.L2ELNode) {
-	const blockPollInterval = 500 * time.Millisecond
-	var lastBlock uint64
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(blockPollInterval):
-			unsafe, err := elNode.EthClient().BlockRefByLabel(ctx, eth.Unsafe)
-			if err != nil {
-				continue
-			}
-			if unsafe.Number != lastBlock {
-				fmt.Fprintf(stderr, "New %s block: number %d, hash %s\n", name, unsafe.Number, unsafe.Hash)
-				lastBlock = unsafe.Number
-			}
-		}
-	}
-}
-
-// proxyEL is a hacky way to intercept EL json rpc requests for logging to get around log filtering
-// bugs.
-func proxyEL(ctx context.Context, stderr io.Writer, addr string, client client.RPC) error {
+func proxyEL(ctx context.Context, stderr io.Writer, listener net.Listener, client client.RPC) error {
 	mux := http.NewServeMux()
-	// Set up the HTTP handler for all incoming requests.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// Ensure the request method is POST, as JSON RPC typically uses POST.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "content-type")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
-		// Read the entire request body.
 		requestBody, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "Failed to read request body", http.StatusInternalServerError)
 			return
 		}
-		defer r.Body.Close() // Close the request body after reading
+		defer r.Body.Close()
 
-		// Parse the incoming JSON RPC request. We use a map to dynamically
-		// extract the method, parameters, and ID.
-		var req map[string]any
-		if err := json.Unmarshal(requestBody, &req); err != nil {
-			http.Error(w, "Invalid JSON RPC request format", http.StatusBadRequest)
-			return
-		}
-
-		// Extract the RPC method name.
-		method, ok := req["method"].(string)
+		response, ok := handleRPCProxyRequest(ctx, stderr, client, requestBody)
 		if !ok {
-			http.Error(w, "Missing or invalid 'method' field in JSON RPC request", http.StatusBadRequest)
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-
-		// Extract RPC parameters. JSON RPC parameters can be an array, an object, or null/missing.
-		var callParams []any
-		if p, ok := req["params"]; ok && p != nil {
-			if arr, isArray := p.([]any); isArray {
-				// If parameters are an array, spread them directly.
-				callParams = arr
-			} else if obj, isObject := p.(map[string]any); isObject {
-				// If parameters are a JSON object, pass the entire object as a single argument.
-				callParams = []any{obj}
-			} else {
-				http.Error(w, "Invalid 'params' field in JSON RPC request (must be array, object, or null)", http.StatusBadRequest)
-				return
-			}
-		}
-		// If 'params' is missing or null, `callParams` remains empty, which is correct for methods without parameters.
-
-		// Extract the request ID. This is crucial for matching responses to requests.
-		id := req["id"] // ID can be string, number, or null. We don't need to check `ok` for this.
-
-		// Prepare a variable to hold the RPC response result.
-		// `json.RawMessage` is used to capture the raw JSON value from the backend
-		// without needing to know its specific Go type beforehand.
-		var rpcResult json.RawMessage
-
-		// Create a context with a timeout for the RPC call to the backend.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // 30-second timeout
-		defer cancel()                                                           // Ensure the context is cancelled to release resources
-
-		fmt.Fprintf(stderr, "%s\n", method)
-
-		// Use the rpc.Client to make the actual call to the backend Ethereum node.
-		// The `callParams...` syntax unpacks the slice into variadic arguments.
-		err = client.CallContext(ctx, &rpcResult, method, callParams...)
+		jsonResponse, err := json.Marshal(response)
 		if err != nil {
-			message := fmt.Sprintf("RPC call to backend failed for method '%s': %v", method, err)
-			// If the RPC call to the backend fails, construct a JSON RPC error response.
-			rpcErr := map[string]any{
-				"jsonrpc": "2.0",
-				"id":      id,
-				"error": map[string]any{
-					"code":    -32000, // Standard JSON RPC server error code for internal errors
-					"message": message,
-				},
-			}
-			fmt.Fprintf(stderr, "RPC error: %s\n", message)
-			jsonResponse, _ := json.Marshal(rpcErr) // Marshaling error is unlikely here, so we ignore it.
-			w.Header().Set("Content-Type", "application/json")
-			// For JSON-RPC, errors are typically returned with an HTTP 200 OK status,
-			// with the error details within the JSON payload.
-			w.WriteHeader(http.StatusOK)
-			if _, err := w.Write(jsonResponse); err != nil {
-				return
-			}
+			http.Error(w, "Failed to marshal RPC response", http.StatusInternalServerError)
 			return
 		}
-
-		// If the RPC call was successful, construct the JSON RPC success response.
-		responseMap := map[string]any{
-			"jsonrpc": "2.0",
-			"id":      id,
-			"result":  rpcResult, // The raw JSON result from the backend node
-		}
-
-		jsonResponse, err := json.Marshal(responseMap)
-		if err != nil {
-			http.Error(w, "Failed to marshal RPC success response", http.StatusInternalServerError)
-			return
-		}
-
-		// Set the Content-Type header and write the successful JSON RPC response.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if _, err := w.Write(jsonResponse); err != nil {
@@ -451,10 +446,17 @@ func proxyEL(ctx context.Context, stderr io.Writer, addr string, client client.R
 		}
 	})
 
-	server := &http.Server{Addr: addr, Handler: mux}
+	server := &http.Server{
+		Addr:              listener.Addr().String(),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      35 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- server.ListenAndServe()
+		errCh <- server.Serve(listener)
 	}()
 	select {
 	case <-ctx.Done():
@@ -463,12 +465,140 @@ func proxyEL(ctx context.Context, stderr io.Writer, addr string, client client.R
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			return fmt.Errorf("shutdown proxy server: %w", err)
 		}
-		return <-errCh
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	case err := <-errCh:
 		if err != nil {
 			return fmt.Errorf("listen and serve: %w", err)
 		}
 		return nil
+	}
+}
+
+type rpcProxyRequest struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+type rpcProxyResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcProxyError  `json:"error,omitempty"`
+}
+
+type rpcProxyError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func handleRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.RPC, body []byte) (any, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return rpcProxyErr(nil, -32700, "empty JSON-RPC request"), true
+	}
+
+	isBatch := trimmed[0] == '['
+	var requests []rpcProxyRequest
+	if isBatch {
+		if err := json.Unmarshal(trimmed, &requests); err != nil {
+			return rpcProxyErr(nil, -32700, "invalid JSON-RPC batch"), true
+		}
+		if len(requests) == 0 {
+			return rpcProxyErr(nil, -32600, "empty JSON-RPC batch"), true
+		}
+	} else {
+		var req rpcProxyRequest
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			return rpcProxyErr(nil, -32700, "invalid JSON-RPC request"), true
+		}
+		requests = []rpcProxyRequest{req}
+	}
+
+	responses := make([]rpcProxyResponse, 0, len(requests))
+	for _, req := range requests {
+		resp, reply := executeRPCProxyRequest(ctx, stderr, client, req)
+		if reply {
+			responses = append(responses, resp)
+		}
+	}
+	if len(responses) == 0 {
+		return nil, false
+	}
+	if isBatch {
+		return responses, true
+	}
+	return responses[0], true
+}
+
+func executeRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.RPC, req rpcProxyRequest) (rpcProxyResponse, bool) {
+	if req.Method == "" {
+		return rpcProxyErr(req.ID, -32600, "missing JSON-RPC method"), true
+	}
+
+	params, err := decodeRPCProxyParams(req.Params)
+	if err != nil {
+		return rpcProxyErr(req.ID, -32602, err.Error()), true
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var result json.RawMessage
+	if err := client.CallContext(callCtx, &result, req.Method, params...); err != nil {
+		message := fmt.Sprintf("RPC call to backend failed for method %q: %v", req.Method, err)
+		fmt.Fprintf(stderr, "RPC error: %s\n", message)
+		return rpcProxyErr(req.ID, -32000, message), true
+	}
+	if len(result) == 0 {
+		result = json.RawMessage("null")
+	}
+	if len(req.ID) == 0 {
+		return rpcProxyResponse{}, false
+	}
+	return rpcProxyResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  result,
+	}, true
+}
+
+func decodeRPCProxyParams(raw json.RawMessage) ([]any, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, nil
+	}
+	switch raw[0] {
+	case '[':
+		var params []any
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, fmt.Errorf("invalid JSON-RPC params array")
+		}
+		return params, nil
+	case '{':
+		var param map[string]any
+		if err := json.Unmarshal(raw, &param); err != nil {
+			return nil, fmt.Errorf("invalid JSON-RPC params object")
+		}
+		return []any{param}, nil
+	default:
+		return nil, fmt.Errorf("invalid JSON-RPC params: expected array, object, or null")
+	}
+}
+
+func rpcProxyErr(id json.RawMessage, code int, message string) rpcProxyResponse {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	return rpcProxyResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &rpcProxyError{
+			Code:    code,
+			Message: message,
+		},
 	}
 }
 
@@ -482,9 +612,10 @@ type testingT struct {
 }
 
 type testingState struct {
-	mu       sync.Mutex
-	tempRoot string
-	cleanups []func()
+	mu            sync.Mutex
+	tempRoot      string
+	tempDirPrefix string
+	cleanups      []func()
 }
 
 type testingFailure struct {
@@ -502,12 +633,13 @@ func asError(v any) error {
 	return nil
 }
 
-func newTestingT(ctx context.Context, stderr io.Writer, tempRoot string) *testingT {
+func newTestingT(ctx context.Context, stderr io.Writer, tempRoot string, tempDirPrefix string) *testingT {
 	logger := newLogger(ctx, stderr)
 	t := &testingT{
 		state: &testingState{
-			tempRoot: tempRoot,
-			cleanups: make([]func(), 0),
+			tempRoot:      tempRoot,
+			tempDirPrefix: tempDirPrefix,
+			cleanups:      make([]func(), 0),
 		},
 		ctx:    ctx,
 		logger: logger,
@@ -638,7 +770,15 @@ func (t *testingT) Skipped() bool {
 
 // TempDir implements devtest.T.
 func (t *testingT) TempDir() string {
-	dir, err := os.MkdirTemp(t.state.tempRoot, "op-up-*")
+	return t.TempDirWithPrefix("")
+}
+
+func (t *testingT) TempDirWithPrefix(prefix string) string {
+	tempDirPrefix := t.state.tempDirPrefix
+	if servicePrefix := tempDirSafePrefix(prefix); servicePrefix != "" {
+		tempDirPrefix += "-" + servicePrefix
+	}
+	dir, err := os.MkdirTemp(t.state.tempRoot, tempDirPrefix+"-*")
 	if err != nil {
 		t.failf("failed to create temp dir: %v", err)
 	}
@@ -648,6 +788,11 @@ func (t *testingT) TempDir() string {
 		}
 	})
 	return dir
+}
+
+func tempDirSafePrefix(prefix string) string {
+	prefix = strings.NewReplacer("/", "-", "\\", "-", " ", "-", "_", "-").Replace(strings.TrimSpace(prefix))
+	return strings.Trim(prefix, "-")
 }
 
 // Tracer implements devtest.T.
