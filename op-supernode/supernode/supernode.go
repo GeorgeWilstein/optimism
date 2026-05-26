@@ -348,8 +348,8 @@ func (s *Supernode) Stop(ctx context.Context) error {
 	select {
 	case <-wgDone:
 		s.log.Info("goroutines finished, closing l1 client")
-	case <-time.After(60 * time.Second):
-		s.log.Error("timed out waiting for chain goroutines to finish after 60s, proceeding with cleanup")
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
 	if s.l1Client != nil {

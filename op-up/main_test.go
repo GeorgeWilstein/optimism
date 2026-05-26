@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -171,6 +172,169 @@ func TestExportDevnetConfigsWritesStandardFiles(t *testing.T) {
 	require.Contains(t, manifest.Files, configExportFile{Path: "depset.json", Kind: "dependency-set", Source: "optimism_dependencySet"})
 }
 
+func TestControlledServiceStopFailureBlocksStartAndAllowsRetry(t *testing.T) {
+	lifecycle := &fakeControlledLifecycle{running: true, stopErr: errors.New("stop failed")}
+	svc := &controlledService{ID: "l2-el", Name: "L2 EL", Kind: "EL", Control: lifecycle}
+	svc.initState()
+
+	err := svc.stop(context.Background())
+	require.ErrorContains(t, err, "stop failed")
+	require.Equal(t, serviceStateStopFailed, svc.status(context.Background()).State)
+
+	err = svc.start(context.Background())
+	require.ErrorContains(t, err, "cannot start from state stop_failed")
+
+	lifecycle.stopErr = nil
+	err = svc.stop(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, serviceStateStopped, svc.status(context.Background()).State)
+
+	err = svc.start(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, serviceStateRunning, svc.status(context.Background()).State)
+}
+
+func TestControlledServiceRestartSkipsStartAfterStopFailure(t *testing.T) {
+	lifecycle := &fakeControlledLifecycle{running: true, stopErr: errors.New("stop failed")}
+	svc := &controlledService{ID: "l2-cl", Name: "L2 CL", Kind: "CL", Control: lifecycle}
+	svc.initState()
+
+	err := svc.restart(context.Background())
+	require.ErrorContains(t, err, "stop failed")
+	require.Equal(t, serviceStateStopFailed, svc.status(context.Background()).State)
+	require.Zero(t, lifecycle.startCalls)
+}
+
+func TestControlledServiceStartTimeoutStaysStartingUntilLateResult(t *testing.T) {
+	startBlock := make(chan struct{})
+	lifecycle := &fakeControlledLifecycle{startBlock: startBlock}
+	svc := &controlledService{ID: "l2-cl", Name: "L2 CL", Kind: "CL", Control: lifecycle}
+	svc.initState()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	err := svc.start(ctx)
+	require.ErrorIs(t, err, errControlOperationPending)
+	status := svc.status(context.Background())
+	require.Equal(t, serviceStateStarting, status.State)
+	require.Contains(t, status.LastError, "start still in progress")
+
+	close(startBlock)
+	require.Eventually(t, func() bool {
+		return svc.status(context.Background()).State == serviceStateRunning
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestControlledServiceStopTimeoutAppliesLateSuccess(t *testing.T) {
+	stopBlock := make(chan struct{})
+	lifecycle := &fakeControlledLifecycle{running: true, stopBlock: stopBlock}
+	svc := &controlledService{ID: "l2-cl", Name: "L2 CL", Kind: "CL", Control: lifecycle}
+	svc.initState()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	err := svc.stop(ctx)
+	require.Error(t, err)
+	status := svc.status(context.Background())
+	require.Equal(t, serviceStateStopFailed, status.State)
+
+	close(stopBlock)
+	require.Eventually(t, func() bool {
+		return svc.status(context.Background()).State == serviceStateStopped
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestControlServerRequiresAuth(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc := &controlledService{ID: "l2-el", Name: "L2 EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}}
+	server, err := newControlServer(ctx, opUpConfig{Dir: t.TempDir()}, &devnetPreset{Name: "minimal"}, []*controlledService{svc})
+	require.NoError(t, err)
+	defer server.Close()
+
+	resp, err := http.Get(server.session.ControlURL + "/services")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	controlResp, err := callControlServer(ctx, server.session, "services", "")
+	require.NoError(t, err)
+	require.Len(t, controlResp.Services, 1)
+	require.Equal(t, "l2-el", controlResp.Services[0].ID)
+}
+
+func TestControlCLIAliasesAndUnknownService(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := t.TempDir()
+	server, err := newControlServer(ctx, opUpConfig{Dir: dir}, &devnetPreset{Name: "minimal"}, []*controlledService{
+		{ID: "l2-el", Name: "L2 EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}},
+	})
+	require.NoError(t, err)
+	defer server.Close()
+
+	for _, alias := range []string{"services", "ls", "list", "ps"} {
+		var stdout bytes.Buffer
+		err := run(ctx, []string{"op-up", "control", alias, "--dir", dir, "--session", server.session.ID}, &stdout, io.Discard)
+		require.NoError(t, err)
+		require.Contains(t, stdout.String(), "Session: "+server.session.ID)
+		require.Contains(t, stdout.String(), "l2-el")
+	}
+
+	var stdout bytes.Buffer
+	err = run(ctx, []string{"op-up", "control", "status", "--dir", dir, "--session", server.session.ID, "missing"}, &stdout, io.Discard)
+	require.ErrorContains(t, err, "unknown service id missing")
+	require.Contains(t, stdout.String(), "Session: "+server.session.ID)
+}
+
+func TestSelectControlSessionDefaultsToNewestLiveSession(t *testing.T) {
+	dir := t.TempDir()
+	oldCtx, oldCancel := context.WithCancel(context.Background())
+	defer oldCancel()
+	oldServer, err := newControlServer(oldCtx, opUpConfig{Dir: dir}, &devnetPreset{Name: "minimal"}, []*controlledService{
+		{ID: "l2-el", Name: "L2 EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}},
+	})
+	require.NoError(t, err)
+	defer oldServer.Close()
+
+	newCtx, newCancel := context.WithCancel(context.Background())
+	defer newCancel()
+	newServer, err := newControlServer(newCtx, opUpConfig{Dir: dir}, &devnetPreset{Name: "interop"}, []*controlledService{
+		{ID: "l2a-el", Name: "L2A EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}},
+	})
+	require.NoError(t, err)
+	defer newServer.Close()
+
+	controlDir := filepath.Join(dir, "control")
+	require.NoError(t, os.Remove(oldServer.file))
+	require.NoError(t, os.Remove(newServer.file))
+	oldSession := oldServer.session
+	oldSession.ID = "old"
+	oldSession.StartedAt = "2026-05-26T10:00:00Z"
+	newSession := newServer.session
+	newSession.ID = "new"
+	newSession.StartedAt = "2026-05-26T11:00:00Z"
+	staleSession := controlSessionMetadata{
+		ID:         "stale",
+		Preset:     "interop",
+		PID:        os.Getpid(),
+		StartedAt:  "2026-05-26T12:00:00Z",
+		ControlURL: "http://127.0.0.1:3",
+		Token:      "stale-token",
+	}
+	require.NoError(t, writeControlSessionFile(filepath.Join(controlDir, "old.json"), oldSession))
+	require.NoError(t, writeControlSessionFile(filepath.Join(controlDir, "new.json"), newSession))
+	require.NoError(t, writeControlSessionFile(filepath.Join(controlDir, "stale.json"), staleSession))
+
+	selected, err := selectControlSession(dir, "")
+	require.NoError(t, err)
+	require.Equal(t, "new", selected.ID)
+
+	selected, err = selectControlSession(dir, "old")
+	require.NoError(t, err)
+	require.Equal(t, "old", selected.ID)
+}
+
 func TestRun(t *testing.T) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -183,7 +347,7 @@ func TestRun(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		defer close(errCh)
-		if err := run(ctx, []string{"op-up", "--dir", t.TempDir()}, io.Discard, &stderr); err != nil {
+		if err := run(ctx, []string{"op-up", "--dir", t.TempDir(), "--l2-el-kind", "op-geth"}, io.Discard, &stderr); err != nil {
 			errCh <- err
 		}
 	}()
@@ -229,7 +393,7 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-var l2ELURLPattern = regexp.MustCompile(`(?m)^\s+L2\s+EL\s+chain=\S+\s+(http://localhost:\d+)\s*$`)
+var l2ELURLPattern = regexp.MustCompile(`(?m)^\s+L2\s+EL\s+control=\S+\s+chain=\S+\s+(http://localhost:\d+)\s*$`)
 
 func firstL2ELURL(output string) string {
 	match := l2ELURLPattern.FindStringSubmatch(output)
@@ -263,4 +427,55 @@ func (s staticRawRPC) BatchCallContext(context.Context, []rpc.BatchElem) error {
 
 func (s staticRawRPC) Subscribe(context.Context, string, any, ...any) (ethereum.Subscription, error) {
 	return nil, errors.New("unexpected subscription")
+}
+
+type fakeControlledLifecycle struct {
+	mu         sync.Mutex
+	running    bool
+	startErr   error
+	stopErr    error
+	startBlock <-chan struct{}
+	stopBlock  <-chan struct{}
+	startCalls int
+	stopCalls  int
+}
+
+func (f *fakeControlledLifecycle) StartControlled(context.Context) error {
+	f.mu.Lock()
+	f.startCalls++
+	startBlock := f.startBlock
+	f.mu.Unlock()
+	if startBlock != nil {
+		<-startBlock
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.running = true
+	return nil
+}
+
+func (f *fakeControlledLifecycle) StopControlled(context.Context) error {
+	f.mu.Lock()
+	f.stopCalls++
+	stopBlock := f.stopBlock
+	f.mu.Unlock()
+	if stopBlock != nil {
+		<-stopBlock
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stopErr != nil {
+		return f.stopErr
+	}
+	f.running = false
+	return nil
+}
+
+func (f *fakeControlledLifecycle) Running() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running
 }

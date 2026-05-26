@@ -13,6 +13,7 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-devstack/dsl"
 	"github.com/ethereum-optimism/optimism/op-devstack/presets"
+	"github.com/ethereum-optimism/optimism/op-devstack/stack"
 	"github.com/ethereum-optimism/optimism/op-devstack/sysgo"
 	opclient "github.com/ethereum-optimism/optimism/op-service/client"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
@@ -46,16 +47,17 @@ type devnetPreset struct {
 }
 
 type runningDevnet struct {
-	L1EL              *devnetEndpoint
-	L1CL              *devnetEndpoint
-	L2Networks        []*namedL2Network
-	L2ELs             []*devnetEndpoint
-	L2CLs             []*devnetEndpoint
-	Services          []*devnetEndpoint
-	Contracts         []*contractSet
-	ExportDepset      bool
-	BackgroundLoggers []func(context.Context, io.Writer)
-	Notes             []string
+	L1EL               *devnetEndpoint
+	L1CL               *devnetEndpoint
+	L2Networks         []*namedL2Network
+	L2ELs              []*devnetEndpoint
+	L2CLs              []*devnetEndpoint
+	Services           []*devnetEndpoint
+	ControlledServices []*controlledService
+	Contracts          []*contractSet
+	ExportDepset       bool
+	BackgroundLoggers  []func(context.Context, io.Writer)
+	Notes              []string
 }
 
 type devnetEndpoint struct {
@@ -200,6 +202,7 @@ func runSelectedDevnet(ctx context.Context, stdout io.Writer, stderr io.Writer, 
 		return err
 	}
 	defer closeLocalEndpointListeners(endpoints)
+	devnet.applyControlEndpointURLs(endpoints)
 
 	configExport, err := exportDevnetConfigs(ctx, cfg, spec, tempRoot, devnet, endpoints)
 	if err != nil {
@@ -207,12 +210,21 @@ func runSelectedDevnet(ctx context.Context, stdout io.Writer, stderr io.Writer, 
 	}
 	fmt.Fprintf(stdout, "Config files: %s\n", configExport.Dir)
 	fmt.Fprintf(stderr, "\nConfig files: %s\n", configExport.Dir)
+	controlServer, err := newControlServer(ctx, cfg, spec, devnet.ControlledServices)
+	if err != nil {
+		return err
+	}
+	defer controlServer.Close()
 
 	if len(endpoints) > 0 {
 		fmt.Fprintln(stderr, "\nServices / Endpoints:")
+		controlIDs := devnet.controlIDsByEndpoint()
 		for _, endpoint := range endpoints {
-			fmt.Fprintf(stderr, "  %-14s %-4s chain=%-12s %s\n", endpoint.Name, endpoint.Layer, endpoint.Chain(), endpoint.LocalURL)
+			fmt.Fprintf(stderr, "  %-14s %-4s control=%-18s chain=%-12s %s\n", endpoint.Name, endpoint.Layer, controlIDs[endpoint.devnetEndpoint], endpoint.Chain(), endpoint.LocalURL)
 		}
+	}
+	if controlServer != nil {
+		fmt.Fprintf(stderr, "\nControl: op-up control services --session %s\n", controlServer.session.ID)
 	}
 	if len(devnet.Contracts) > 0 {
 		fmt.Fprintln(stderr, "\nDeployed Contracts:")
@@ -233,13 +245,15 @@ func runSelectedDevnet(ctx context.Context, stdout io.Writer, stderr io.Writer, 
 	fmt.Fprintln(stderr, "\nPress Ctrl+C to stop the devnet and clean up resources.")
 
 	errCh := make(chan error, len(endpoints))
+	controlledByEndpoint := devnet.controlledServiceByEndpoint()
 	for _, endpoint := range endpoints {
 		if endpoint.Listener == nil || endpoint.RPC == nil {
 			continue
 		}
 		endpoint := endpoint
+		controlled := controlledByEndpoint[endpoint.devnetEndpoint]
 		go func() {
-			errCh <- proxyEL(ctx, stderr, endpoint.Listener, endpoint.RPC)
+			errCh <- proxyEL(ctx, stderr, endpoint.Listener, endpoint.RPC, controlled)
 		}()
 	}
 	for _, logger := range devnet.BackgroundLoggers {
@@ -276,6 +290,40 @@ func (d *runningDevnet) localEndpoints() ([]*localEndpoint, error) {
 		requests = appendLocalEndpointRequests(requests, d.Services)
 	}
 	return bindLocalEndpoints(requests)
+}
+
+func (d *runningDevnet) applyControlEndpointURLs(endpoints []*localEndpoint) {
+	for _, svc := range d.ControlledServices {
+		if svc == nil || svc.Endpoint == nil {
+			continue
+		}
+		for _, endpoint := range endpoints {
+			if endpoint != nil && endpoint.devnetEndpoint == svc.Endpoint {
+				svc.EndpointURL = endpoint.LocalURL
+				break
+			}
+		}
+	}
+}
+
+func (d *runningDevnet) controlIDsByEndpoint() map[*devnetEndpoint]string {
+	out := make(map[*devnetEndpoint]string)
+	for _, svc := range d.ControlledServices {
+		if svc != nil && svc.Endpoint != nil {
+			out[svc.Endpoint] = svc.ID
+		}
+	}
+	return out
+}
+
+func (d *runningDevnet) controlledServiceByEndpoint() map[*devnetEndpoint]*controlledService {
+	out := make(map[*devnetEndpoint]*controlledService)
+	for _, svc := range d.ControlledServices {
+		if svc != nil && svc.Endpoint != nil {
+			out[svc.Endpoint] = svc
+		}
+	}
+	return out
 }
 
 func appendLocalEndpointRequests(out []localEndpointRequest, endpoints []*devnetEndpoint) []localEndpointRequest {
@@ -389,14 +437,24 @@ func buildInteropDevnet(t *testingT) (*runningDevnet, error) {
 	if err != nil {
 		return nil, err
 	}
+	l2AEp := l2ELEndpoint("L2A", sys.L2ELA)
+	l2BEp := l2ELEndpoint("L2B", sys.L2ELB)
+	l2ACLEp := l2CLEndpoint("L2A CL", sys.L2ACL)
+	l2BCLEp := l2CLEndpoint("L2B CL", sys.L2BCL)
+	superEp := supernodeEndpoint("Supernode", sys.Supernode)
 	return &runningDevnet{
 		L1EL:       l1ELEndpoint("L1", sys.L1EL),
 		L1CL:       l1CLEndpoint("L1 Beacon", sys.L1CL),
 		L2Networks: []*namedL2Network{l2Network("L2A", sys.L2A), l2Network("L2B", sys.L2B)},
-		L2ELs:      []*devnetEndpoint{l2ELEndpoint("L2A", sys.L2ELA), l2ELEndpoint("L2B", sys.L2ELB)},
-		L2CLs:      []*devnetEndpoint{l2CLEndpoint("L2A CL", sys.L2ACL), l2CLEndpoint("L2B CL", sys.L2BCL)},
-		Services: []*devnetEndpoint{
-			supernodeEndpoint("Supernode", sys.Supernode),
+		L2ELs:      []*devnetEndpoint{l2AEp, l2BEp},
+		L2CLs:      []*devnetEndpoint{l2ACLEp, l2BCLEp},
+		Services:   []*devnetEndpoint{superEp},
+		ControlledServices: []*controlledService{
+			controlledL2EL("l2a-el", "L2A EL", sys.L2ELA, l2AEp),
+			controlledL2EL("l2b-el", "L2B EL", sys.L2ELB, l2BEp),
+			controlledL2CL("l2a-cl", "L2A CL", sys.L2ACL, l2ACLEp),
+			controlledL2CL("l2b-cl", "L2B CL", sys.L2BCL, l2BCLEp),
+			controlledSupernode("supernode", "Supernode", sys.Supernode, superEp),
 		},
 		Contracts: []*contractSet{
 			contractsForL2("L2A", sys.L2A),
@@ -423,12 +481,22 @@ func buildTwoL2Devnet(t *testingT) (*runningDevnet, error) {
 	}
 	l2AEL := sys.L2A.PublicRPC()
 	l2BEL := sys.L2B.PublicRPC()
+	l2AEp := l2ELEndpoint("L2A", l2AEL)
+	l2BEp := l2ELEndpoint("L2B", l2BEL)
+	l2ACLEp := l2CLEndpoint("L2A CL", sys.L2ACL)
+	l2BCLEp := l2CLEndpoint("L2B CL", sys.L2BCL)
 	return &runningDevnet{
 		L1EL:       l1ELEndpoint("L1", sys.L1EL),
 		L1CL:       l1CLEndpoint("L1 Beacon", sys.L1CL),
 		L2Networks: []*namedL2Network{l2Network("L2A", sys.L2A), l2Network("L2B", sys.L2B)},
-		L2ELs:      []*devnetEndpoint{l2ELEndpoint("L2A", l2AEL), l2ELEndpoint("L2B", l2BEL)},
-		L2CLs:      []*devnetEndpoint{l2CLEndpoint("L2A CL", sys.L2ACL), l2CLEndpoint("L2B CL", sys.L2BCL)},
+		L2ELs:      []*devnetEndpoint{l2AEp, l2BEp},
+		L2CLs:      []*devnetEndpoint{l2ACLEp, l2BCLEp},
+		ControlledServices: []*controlledService{
+			controlledL2EL("l2a-el", "L2A EL", l2AEL, l2AEp),
+			controlledL2EL("l2b-el", "L2B EL", l2BEL, l2BEp),
+			controlledL2CL("l2a-cl", "L2A CL", sys.L2ACL, l2ACLEp),
+			controlledL2CL("l2b-cl", "L2B CL", sys.L2BCL, l2BCLEp),
+		},
 		Contracts: []*contractSet{
 			contractsForL2("L2A", sys.L2A),
 			contractsForL2("L2B", sys.L2B),
@@ -443,13 +511,23 @@ func buildMultinodeDevnet(t *testingT) (*runningDevnet, error) {
 	if err != nil {
 		return nil, err
 	}
+	seqELEp := l2ELEndpoint("L2 sequencer", sys.L2EL)
+	verELEp := l2ELEndpoint("L2 verifier", sys.L2ELB)
+	seqCLEp := l2CLEndpoint("L2 sequencer CL", sys.L2CL)
+	verCLEp := l2CLEndpoint("L2 verifier CL", sys.L2CLB)
 	return &runningDevnet{
 		L1EL:       l1ELEndpoint("L1", sys.L1EL),
 		L1CL:       l1CLEndpoint("L1 Beacon", sys.L1CL),
 		L2Networks: []*namedL2Network{l2Network("L2", sys.L2Chain)},
-		L2ELs:      []*devnetEndpoint{l2ELEndpoint("L2 sequencer", sys.L2EL), l2ELEndpoint("L2 verifier", sys.L2ELB)},
-		L2CLs:      []*devnetEndpoint{l2CLEndpoint("L2 sequencer CL", sys.L2CL), l2CLEndpoint("L2 verifier CL", sys.L2CLB)},
-		Contracts:  []*contractSet{contractsForL2("L2", sys.L2Chain)},
+		L2ELs:      []*devnetEndpoint{seqELEp, verELEp},
+		L2CLs:      []*devnetEndpoint{seqCLEp, verCLEp},
+		ControlledServices: []*controlledService{
+			controlledL2EL("l2-sequencer-el", "L2 sequencer EL", sys.L2EL, seqELEp),
+			controlledL2EL("l2-verifier-el", "L2 verifier EL", sys.L2ELB, verELEp),
+			controlledL2CL("l2-sequencer-cl", "L2 sequencer CL", sys.L2CL, seqCLEp),
+			controlledL2CL("l2-verifier-cl", "L2 verifier CL", sys.L2CLB, verCLEp),
+		},
+		Contracts: []*contractSet{contractsForL2("L2", sys.L2Chain)},
 	}, nil
 }
 
@@ -460,19 +538,25 @@ func buildTwoVerifiersDevnet(t *testingT) (*runningDevnet, error) {
 	if err != nil {
 		return nil, err
 	}
+	seqELEp := l2ELEndpoint("L2 sequencer", sys.L2EL)
+	verBEL := l2ELEndpoint("L2 verifier B", sys.L2ELB)
+	verCEL := l2ELEndpoint("L2 verifier C", sys.L2ELC)
+	seqCLEp := l2CLEndpoint("L2 sequencer CL", sys.L2CL)
+	verBCL := l2CLEndpoint("L2 verifier B CL", sys.L2CLB)
+	verCCL := l2CLEndpoint("L2 verifier C CL", sys.L2CLC)
 	return &runningDevnet{
 		L1EL:       l1ELEndpoint("L1", sys.L1EL),
 		L1CL:       l1CLEndpoint("L1 Beacon", sys.L1CL),
 		L2Networks: []*namedL2Network{l2Network("L2", sys.L2Chain)},
-		L2ELs: []*devnetEndpoint{
-			l2ELEndpoint("L2 sequencer", sys.L2EL),
-			l2ELEndpoint("L2 verifier B", sys.L2ELB),
-			l2ELEndpoint("L2 verifier C", sys.L2ELC),
-		},
-		L2CLs: []*devnetEndpoint{
-			l2CLEndpoint("L2 sequencer CL", sys.L2CL),
-			l2CLEndpoint("L2 verifier B CL", sys.L2CLB),
-			l2CLEndpoint("L2 verifier C CL", sys.L2CLC),
+		L2ELs:      []*devnetEndpoint{seqELEp, verBEL, verCEL},
+		L2CLs:      []*devnetEndpoint{seqCLEp, verBCL, verCCL},
+		ControlledServices: []*controlledService{
+			controlledL2EL("l2-sequencer-el", "L2 sequencer EL", sys.L2EL, seqELEp),
+			controlledL2EL("l2-verifier-b-el", "L2 verifier B EL", sys.L2ELB, verBEL),
+			controlledL2EL("l2-verifier-c-el", "L2 verifier C EL", sys.L2ELC, verCEL),
+			controlledL2CL("l2-sequencer-cl", "L2 sequencer CL", sys.L2CL, seqCLEp),
+			controlledL2CL("l2-verifier-b-cl", "L2 verifier B CL", sys.L2CLB, verBCL),
+			controlledL2CL("l2-verifier-c-cl", "L2 verifier C CL", sys.L2CLC, verCCL),
 		},
 		Contracts: []*contractSet{contractsForL2("L2", sys.L2Chain)},
 	}, nil
@@ -517,13 +601,19 @@ func buildPreset[T any](fn func() T) (out T, err error) {
 }
 
 func singleChainDevnet(l1 *dsl.L1ELNode, l1CL *dsl.L1CLNode, l2 *dsl.L2Network, l2EL *dsl.L2ELNode, l2CL *dsl.L2CLNode) *runningDevnet {
+	l2ELEp := l2ELEndpoint("L2", l2EL)
+	l2CLEp := l2CLEndpoint("L2 CL", l2CL)
 	return &runningDevnet{
 		L1EL:       l1ELEndpoint("L1", l1),
 		L1CL:       l1CLEndpoint("L1 Beacon", l1CL),
 		L2Networks: []*namedL2Network{l2Network("L2", l2)},
-		L2ELs:      []*devnetEndpoint{l2ELEndpoint("L2", l2EL)},
-		L2CLs:      []*devnetEndpoint{l2CLEndpoint("L2 CL", l2CL)},
-		Contracts:  []*contractSet{contractsForL2("L2", l2)},
+		L2ELs:      []*devnetEndpoint{l2ELEp},
+		L2CLs:      []*devnetEndpoint{l2CLEp},
+		ControlledServices: []*controlledService{
+			controlledL2EL("l2-el", "L2 EL", l2EL, l2ELEp),
+			controlledL2CL("l2-cl", "L2 CL", l2CL, l2CLEp),
+		},
+		Contracts: []*contractSet{contractsForL2("L2", l2)},
 	}
 }
 
@@ -593,6 +683,10 @@ func l2ELEndpoint(name string, node *dsl.L2ELNode) *devnetEndpoint {
 	}
 }
 
+func controlledL2EL(id string, name string, node *dsl.L2ELNode, endpoint *devnetEndpoint) *controlledService {
+	return controlledLifecycleService(id, name, "EL", endpoint.ChainID, endpoint, endpoint.RPC, node.Escape())
+}
+
 func l2CLEndpoint(name string, node *dsl.L2CLNode) *devnetEndpoint {
 	return &devnetEndpoint{
 		Name:    name,
@@ -602,12 +696,33 @@ func l2CLEndpoint(name string, node *dsl.L2CLNode) *devnetEndpoint {
 	}
 }
 
+func controlledL2CL(id string, name string, node *dsl.L2CLNode, endpoint *devnetEndpoint) *controlledService {
+	return controlledLifecycleService(id, name, "CL", endpoint.ChainID, endpoint, endpoint.RPC, node.Escape())
+}
+
 func supernodeEndpoint(name string, node *dsl.Supernode) *devnetEndpoint {
 	return &devnetEndpoint{
 		Name:       name,
 		Layer:      "RPC",
 		ChainLabel: "shared",
 		RPC:        node.ClientRPC(),
+	}
+}
+
+func controlledSupernode(id string, name string, node *dsl.Supernode, endpoint *devnetEndpoint) *controlledService {
+	return controlledLifecycleService(id, name, "RPC", eth.ChainID{}, endpoint, endpoint.RPC, node.Escape())
+}
+
+func controlledLifecycleService(id string, name string, kind string, chainID eth.ChainID, endpoint *devnetEndpoint, rpc opclient.RPC, candidate any) *controlledService {
+	control, _ := candidate.(stack.ControlledLifecycle)
+	return &controlledService{
+		ID:       id,
+		Name:     name,
+		Kind:     kind,
+		ChainID:  chainID,
+		Endpoint: endpoint,
+		RPC:      rpc,
+		Control:  control,
 	}
 }
 

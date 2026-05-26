@@ -129,6 +129,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	app.Commands = []*cli.Command{
 		upCommand(),
+		controlCommand(),
 		presetsCommand(),
 		smokeCommand(),
 	}
@@ -407,7 +408,7 @@ func logInterop(ctx context.Context, stderr io.Writer, sys *presets.TwoL2Superno
 	}
 }
 
-func proxyEL(ctx context.Context, stderr io.Writer, listener net.Listener, client client.RPC) error {
+func proxyEL(ctx context.Context, stderr io.Writer, listener net.Listener, client client.RPC, controlled *controlledService) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -429,7 +430,7 @@ func proxyEL(ctx context.Context, stderr io.Writer, listener net.Listener, clien
 		}
 		defer r.Body.Close()
 
-		response, ok := handleRPCProxyRequest(ctx, stderr, client, requestBody)
+		response, ok := handleRPCProxyRequest(ctx, stderr, client, controlled, requestBody)
 		if !ok {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -495,7 +496,7 @@ type rpcProxyError struct {
 	Message string `json:"message"`
 }
 
-func handleRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.RPC, body []byte) (any, bool) {
+func handleRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.RPC, controlled *controlledService, body []byte) (any, bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return rpcProxyErr(nil, -32700, "empty JSON-RPC request"), true
@@ -520,7 +521,7 @@ func handleRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.
 
 	responses := make([]rpcProxyResponse, 0, len(requests))
 	for _, req := range requests {
-		resp, reply := executeRPCProxyRequest(ctx, stderr, client, req)
+		resp, reply := executeRPCProxyRequest(ctx, stderr, client, controlled, req)
 		if reply {
 			responses = append(responses, resp)
 		}
@@ -534,9 +535,12 @@ func handleRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.
 	return responses[0], true
 }
 
-func executeRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.RPC, req rpcProxyRequest) (rpcProxyResponse, bool) {
+func executeRPCProxyRequest(ctx context.Context, stderr io.Writer, client client.RPC, controlled *controlledService, req rpcProxyRequest) (rpcProxyResponse, bool) {
 	if req.Method == "" {
 		return rpcProxyErr(req.ID, -32600, "missing JSON-RPC method"), true
+	}
+	if controlled != nil && !controlled.proxyAvailable() {
+		return backendStoppedError(req.ID, req.Method), true
 	}
 
 	params, err := decodeRPCProxyParams(req.Params)
