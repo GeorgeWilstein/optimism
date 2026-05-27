@@ -91,6 +91,7 @@ type controlSessionMetadata struct {
 	StartedAt  string                    `json:"started_at"`
 	ControlURL string                    `json:"control_url"`
 	Token      string                    `json:"token"`
+	LogFile    string                    `json:"log_file,omitempty"`
 	Services   []controlledServiceStatus `json:"services"`
 }
 
@@ -290,7 +291,11 @@ func callControlServer(ctx context.Context, session controlSessionMetadata, acti
 }
 
 func printControlResponse(w io.Writer, resp controlResponse, action string) {
-	fmt.Fprintf(w, "Session: %s\nPreset: %s\nPID: %d\n\n", resp.Session.ID, resp.Session.Preset, resp.Session.PID)
+	fmt.Fprintf(w, "Session: %s\nPreset: %s\nPID: %d\n", resp.Session.ID, resp.Session.Preset, resp.Session.PID)
+	if resp.Session.LogFile != "" {
+		fmt.Fprintf(w, "Logs: %s\n", resp.Session.LogFile)
+	}
+	fmt.Fprintln(w)
 	if resp.Service != nil {
 		printControlServices(w, []controlledServiceStatus{*resp.Service})
 		if resp.Error == "" && action != "status" && action != "services" && resp.Service.LastError != "" && (resp.Service.State == serviceStateStarting || resp.Service.State == serviceStateStopping) {
@@ -325,7 +330,7 @@ func printControlServices(w io.Writer, services []controlledServiceStatus) {
 	_ = tw.Flush()
 }
 
-func newControlServer(ctx context.Context, cfg opUpConfig, spec *devnetPreset, services []*controlledService) (*controlServer, error) {
+func newControlServer(ctx context.Context, cfg opUpConfig, spec *devnetPreset, services []*controlledService, runID string, logFilePath string) (*controlServer, error) {
 	if len(services) == 0 {
 		return nil, nil
 	}
@@ -344,7 +349,10 @@ func newControlServer(ctx context.Context, cfg opUpConfig, spec *devnetPreset, s
 	if err != nil {
 		return nil, fmt.Errorf("listen for control server: %w", err)
 	}
-	id := fmt.Sprintf("op-up-%s-%s-%d", tempDirSafePrefix(spec.Name), time.Now().UTC().Format("20060102T150405Z"), os.Getpid())
+	id := runID
+	if id == "" {
+		id = newOpUpRunID(spec.Name)
+	}
 	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	byID := make(map[string]*controlledService, len(services))
 	for _, svc := range services {
@@ -358,6 +366,7 @@ func newControlServer(ctx context.Context, cfg opUpConfig, spec *devnetPreset, s
 		StartedAt:  startedAt,
 		ControlURL: "http://" + listener.Addr().String(),
 		Token:      token,
+		LogFile:    logFilePath,
 		Services:   serviceStatuses(ctx, services),
 	}
 	file := filepath.Join(controlDir, id+".json")

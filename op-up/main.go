@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -269,30 +272,120 @@ func runOpUp(ctx context.Context, stdout io.Writer, stderr io.Writer, cfg opUpCo
 		return fmt.Errorf("restrict the op-up temp dir: %w", err)
 	}
 
+	runID := newOpUpRunID(spec.Name)
+	logFile, logFilePath, err := createRunLogFile(cfg, runID)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	fmt.Fprintf(stderr, "\nLogs: %s\n", logFilePath)
+
 	devtest.RootContext = ctx
-	t := newTestingT(ctx, stderr, tempRoot, fmt.Sprintf("op-up-%s", spec.Name))
+	t := newTestingT(ctx, stderr, tempRoot, fmt.Sprintf("op-up-%s", spec.Name), logFile)
 	defer t.doCleanup()
 
 	devnet, err := spec.Build(t)
 	if err != nil {
 		return err
 	}
-	if err := runSelectedDevnet(ctx, stdout, stderr, cfg, spec, tempRoot, devnet); err != nil {
+	if err := runSelectedDevnet(ctx, stdout, stderr, cfg, spec, tempRoot, devnet, runID, logFilePath); err != nil {
 		return err
 	}
 	fmt.Fprintf(stderr, "\nPlease consider filling out this survey to influence future development: https://www.surveymonkey.com/r/JTGHFK3\n")
 	return nil
 }
 
-func newLogger(ctx context.Context, stderr io.Writer) log.Logger {
-	logHandler := oplog.NewLogHandler(stderr, oplog.DefaultCLIConfig())
-	logHandler = logfilter.WrapFilterHandler(logHandler)
-	logHandler.(logfilter.FilterHandler).Set(logfilter.DefaultMute())
+func newOpUpRunID(preset string) string {
+	return fmt.Sprintf("op-up-%s-%s-%d", tempDirSafePrefix(preset), time.Now().UTC().Format("20060102T150405Z"), os.Getpid())
+}
+
+func createRunLogFile(cfg opUpConfig, runID string) (*os.File, string, error) {
+	logDir := filepath.Join(cfg.Dir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("create log dir: %w", err)
+	}
+	if err := os.Chmod(logDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("restrict log dir: %w", err)
+	}
+	logPath := filepath.Join(logDir, runID+".log")
+	file, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, "", fmt.Errorf("open run log: %w", err)
+	}
+	return file, logPath, nil
+}
+
+func newLogger(ctx context.Context, stderr io.Writer, logWriters ...io.Writer) log.Logger {
+	terminalHandler := oplog.NewLogHandler(stderr, oplog.DefaultCLIConfig())
+	terminalHandler = logfilter.WrapFilterHandler(terminalHandler)
+	terminalHandler.(logfilter.FilterHandler).Set(logfilter.DefaultMute())
+
+	handlers := []slog.Handler{terminalHandler}
+	for _, logWriter := range logWriters {
+		if logWriter == nil {
+			continue
+		}
+		cfg := oplog.DefaultCLIConfig()
+		cfg.Color = false
+		handlers = append(handlers, oplog.NewLogHandler(logWriter, cfg))
+	}
+
+	logHandler := newTeeLogHandler(handlers...)
 	logHandler = logfilter.WrapContextHandler(logHandler)
 	logger := log.NewLogger(logHandler)
 	oplog.SetGlobalLogHandler(logHandler)
 	logger.SetContext(ctx)
 	return logger
+}
+
+type teeLogHandler struct {
+	handlers []slog.Handler
+}
+
+func newTeeLogHandler(handlers ...slog.Handler) slog.Handler {
+	out := make([]slog.Handler, 0, len(handlers))
+	for _, handler := range handlers {
+		if handler != nil {
+			out = append(out, handler)
+		}
+	}
+	return teeLogHandler{handlers: out}
+}
+
+func (h teeLogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	for _, handler := range h.handlers {
+		if handler.Enabled(ctx, level) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h teeLogHandler) Handle(ctx context.Context, record slog.Record) error {
+	var result error
+	for _, handler := range h.handlers {
+		if !handler.Enabled(ctx, record.Level) {
+			continue
+		}
+		result = errors.Join(result, handler.Handle(ctx, record.Clone()))
+	}
+	return result
+}
+
+func (h teeLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := make([]slog.Handler, 0, len(h.handlers))
+	for _, handler := range h.handlers {
+		next = append(next, handler.WithAttrs(attrs))
+	}
+	return teeLogHandler{handlers: next}
+}
+
+func (h teeLogHandler) WithGroup(name string) slog.Handler {
+	next := make([]slog.Handler, 0, len(h.handlers))
+	for _, handler := range h.handlers {
+		next = append(next, handler.WithGroup(name))
+	}
+	return teeLogHandler{handlers: next}
 }
 
 func newMinimalSystem(t *testingT) (sys *presets.Minimal, err error) {
@@ -408,44 +501,13 @@ func logInterop(ctx context.Context, stderr io.Writer, sys *presets.TwoL2Superno
 	}
 }
 
-func proxyEL(ctx context.Context, stderr io.Writer, listener net.Listener, client client.RPC, controlled *controlledService) error {
+func proxyEL(ctx context.Context, stderr io.Writer, listener net.Listener, client client.RPC, backendURL string, controlled *controlledService) error {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "content-type")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		requestBody, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, "Failed to read request body", http.StatusInternalServerError)
-			return
-		}
-		defer r.Body.Close()
-
-		response, ok := handleRPCProxyRequest(ctx, stderr, client, controlled, requestBody)
-		if !ok {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		jsonResponse, err := json.Marshal(response)
-		if err != nil {
-			http.Error(w, "Failed to marshal RPC response", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if _, err := w.Write(jsonResponse); err != nil {
-			return
-		}
-	})
+	handler, err := rpcProxyHandler(ctx, stderr, client, backendURL, controlled)
+	if err != nil {
+		return err
+	}
+	mux.Handle("/", handler)
 
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
@@ -475,6 +537,94 @@ func proxyEL(ctx context.Context, stderr io.Writer, listener net.Listener, clien
 			return fmt.Errorf("listen and serve: %w", err)
 		}
 		return nil
+	}
+}
+
+func rpcProxyHandler(ctx context.Context, stderr io.Writer, client client.RPC, backendURL string, controlled *controlledService) (http.Handler, error) {
+	if backendURL != "" {
+		target, err := url.Parse(backendURL)
+		if err != nil {
+			return nil, fmt.Errorf("parse backend URL %q: %w", backendURL, err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		originalDirector := proxy.Director
+		proxy.Director = func(r *http.Request) {
+			originalDirector(r)
+			r.Host = target.Host
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !prepareRPCProxyResponse(w, r) {
+				return
+			}
+			if controlled != nil && !controlled.proxyAvailable() {
+				writeRPCProxyStopped(ctx, stderr, w, r, controlled)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}), nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !prepareRPCProxyResponse(w, r) {
+			return
+		}
+
+		requestBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "Failed to read request body", http.StatusInternalServerError)
+			return
+		}
+		defer r.Body.Close()
+
+		response, ok := handleRPCProxyRequest(ctx, stderr, client, controlled, requestBody)
+		if !ok {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeRPCProxyJSON(w, response)
+	}), nil
+}
+
+func prepareRPCProxyResponse(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "content-type")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return false
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	return true
+}
+
+func writeRPCProxyStopped(ctx context.Context, stderr io.Writer, w http.ResponseWriter, r *http.Request, controlled *controlledService) {
+	requestBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "Failed to read request body", http.StatusInternalServerError)
+		return
+	}
+	defer r.Body.Close()
+
+	response, ok := handleRPCProxyRequest(ctx, stderr, nil, controlled, requestBody)
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeRPCProxyJSON(w, response)
+}
+
+func writeRPCProxyJSON(w http.ResponseWriter, response any) {
+	jsonResponse, err := json.Marshal(response)
+	if err != nil {
+		http.Error(w, "Failed to marshal RPC response", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(jsonResponse); err != nil {
+		return
 	}
 }
 
@@ -637,8 +787,8 @@ func asError(v any) error {
 	return nil
 }
 
-func newTestingT(ctx context.Context, stderr io.Writer, tempRoot string, tempDirPrefix string) *testingT {
-	logger := newLogger(ctx, stderr)
+func newTestingT(ctx context.Context, stderr io.Writer, tempRoot string, tempDirPrefix string, logWriters ...io.Writer) *testingT {
+	logger := newLogger(ctx, stderr, logWriters...)
 	t := &testingT{
 		state: &testingState{
 			tempRoot:      tempRoot,

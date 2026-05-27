@@ -66,6 +66,7 @@ type devnetEndpoint struct {
 	ChainID    eth.ChainID
 	ChainLabel string
 	RPC        opclient.RPC
+	BackendURL string
 	DirectURL  string
 }
 
@@ -189,7 +190,7 @@ func printPresetList(w io.Writer) error {
 	return err
 }
 
-func runSelectedDevnet(ctx context.Context, stdout io.Writer, stderr io.Writer, cfg opUpConfig, spec *devnetPreset, tempRoot string, devnet *runningDevnet) error {
+func runSelectedDevnet(ctx context.Context, stdout io.Writer, stderr io.Writer, cfg opUpConfig, spec *devnetPreset, tempRoot string, devnet *runningDevnet, runID string, logFilePath string) error {
 	fmt.Fprintf(stderr, "\nPreset: %s\n", spec.Name)
 	fmt.Fprintf(stderr, "%s\n\n", spec.Description)
 
@@ -210,7 +211,10 @@ func runSelectedDevnet(ctx context.Context, stdout io.Writer, stderr io.Writer, 
 	}
 	fmt.Fprintf(stdout, "Config files: %s\n", configExport.Dir)
 	fmt.Fprintf(stderr, "\nConfig files: %s\n", configExport.Dir)
-	controlServer, err := newControlServer(ctx, cfg, spec, devnet.ControlledServices)
+	if logFilePath != "" {
+		fmt.Fprintf(stdout, "Logs: %s\n", logFilePath)
+	}
+	controlServer, err := newControlServer(ctx, cfg, spec, devnet.ControlledServices, runID, logFilePath)
 	if err != nil {
 		return err
 	}
@@ -253,7 +257,7 @@ func runSelectedDevnet(ctx context.Context, stdout io.Writer, stderr io.Writer, 
 		endpoint := endpoint
 		controlled := controlledByEndpoint[endpoint.devnetEndpoint]
 		go func() {
-			errCh <- proxyEL(ctx, stderr, endpoint.Listener, endpoint.RPC, controlled)
+			errCh <- proxyEL(ctx, stderr, endpoint.Listener, endpoint.RPC, endpoint.BackendURL, controlled)
 		}()
 	}
 	for _, logger := range devnet.BackgroundLoggers {
@@ -439,21 +443,16 @@ func buildInteropDevnet(t *testingT) (*runningDevnet, error) {
 	}
 	l2AEp := l2ELEndpoint("L2A", sys.L2ELA)
 	l2BEp := l2ELEndpoint("L2B", sys.L2ELB)
-	l2ACLEp := l2CLEndpoint("L2A CL", sys.L2ACL)
-	l2BCLEp := l2CLEndpoint("L2B CL", sys.L2BCL)
 	superEp := supernodeEndpoint("Supernode", sys.Supernode)
 	return &runningDevnet{
 		L1EL:       l1ELEndpoint("L1", sys.L1EL),
 		L1CL:       l1CLEndpoint("L1 Beacon", sys.L1CL),
 		L2Networks: []*namedL2Network{l2Network("L2A", sys.L2A), l2Network("L2B", sys.L2B)},
 		L2ELs:      []*devnetEndpoint{l2AEp, l2BEp},
-		L2CLs:      []*devnetEndpoint{l2ACLEp, l2BCLEp},
 		Services:   []*devnetEndpoint{superEp},
 		ControlledServices: []*controlledService{
 			controlledL2EL("l2a-el", "L2A EL", sys.L2ELA, l2AEp),
 			controlledL2EL("l2b-el", "L2B EL", sys.L2ELB, l2BEp),
-			controlledL2CL("l2a-cl", "L2A CL", sys.L2ACL, l2ACLEp),
-			controlledL2CL("l2b-cl", "L2B CL", sys.L2BCL, l2BCLEp),
 			controlledSupernode("supernode", "Supernode", sys.Supernode, superEp),
 		},
 		Contracts: []*contractSet{
@@ -468,6 +467,7 @@ func buildInteropDevnet(t *testingT) (*runningDevnet, error) {
 		},
 		Notes: []string{
 			fmt.Sprintf("Interop activates %d seconds after genesis; run `op-up smoke-interop all --l2a-rpc <printed L2A EL URL> --l2b-rpc <printed L2B EL URL> --private-key <printed Test Account Private Key>` in another terminal for a cross-chain smoke test.", defaultInteropActivationSecs),
+			"Supernode per-chain rollup RPCs are available at <printed Supernode RPC>/<chain-id>, for example /901 and /902.",
 		},
 	}, nil
 }
@@ -706,6 +706,7 @@ func supernodeEndpoint(name string, node *dsl.Supernode) *devnetEndpoint {
 		Layer:      "RPC",
 		ChainLabel: "shared",
 		RPC:        node.ClientRPC(),
+		BackendURL: node.UserRPC(),
 	}
 }
 

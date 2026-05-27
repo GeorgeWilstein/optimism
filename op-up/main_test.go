@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -82,6 +83,55 @@ func TestTempDirWithPrefixIncludesPresetAndServiceName(t *testing.T) {
 	dir := tt.TempDirWithPrefix("l2-el-sequencer-901")
 	require.DirExists(t, dir)
 	require.Contains(t, filepath.Base(dir), "op-up-interop-l2-el-sequencer-901-")
+}
+
+func TestCreateRunLogFile(t *testing.T) {
+	cfg := opUpConfig{Dir: t.TempDir()}
+	logFile, logFilePath, err := createRunLogFile(cfg, "op-up-minimal-test")
+	require.NoError(t, err)
+	defer logFile.Close()
+
+	_, err = logFile.WriteString("hello\n")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(cfg.Dir, "logs", "op-up-minimal-test.log"), logFilePath)
+
+	data, err := os.ReadFile(logFilePath)
+	require.NoError(t, err)
+	require.Equal(t, "hello\n", string(data))
+	info, err := os.Stat(logFilePath)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestNewLoggerWritesToFileSink(t *testing.T) {
+	var stderr bytes.Buffer
+	var logs bytes.Buffer
+	logger := newLogger(context.Background(), &stderr, &logs)
+
+	logger.Info("service started", "service", "l2-el")
+
+	require.Contains(t, logs.String(), "service started")
+	require.Contains(t, logs.String(), "l2-el")
+	require.NotContains(t, stderr.String(), "service started")
+}
+
+func TestRPCProxyHandlerPreservesBackendPath(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/901", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"optimism":"1.0"}}`))
+	}))
+	defer backend.Close()
+
+	handler, err := rpcProxyHandler(context.Background(), io.Discard, nil, backend.URL, nil)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "http://op-up.local/901", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"rpc_modules","params":[]}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.JSONEq(t, `{"jsonrpc":"2.0","id":1,"result":{"optimism":"1.0"}}`, rec.Body.String())
 }
 
 func TestSmokeInteropRequiresRPCFlags(t *testing.T) {
@@ -248,7 +298,7 @@ func TestControlServerRequiresAuth(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	svc := &controlledService{ID: "l2-el", Name: "L2 EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}}
-	server, err := newControlServer(ctx, opUpConfig{Dir: t.TempDir()}, &devnetPreset{Name: "minimal"}, []*controlledService{svc})
+	server, err := newControlServer(ctx, opUpConfig{Dir: t.TempDir()}, &devnetPreset{Name: "minimal"}, []*controlledService{svc}, "op-up-minimal-test", "/tmp/op-up-minimal-test.log")
 	require.NoError(t, err)
 	defer server.Close()
 
@@ -269,7 +319,7 @@ func TestControlCLIAliasesAndUnknownService(t *testing.T) {
 	dir := t.TempDir()
 	server, err := newControlServer(ctx, opUpConfig{Dir: dir}, &devnetPreset{Name: "minimal"}, []*controlledService{
 		{ID: "l2-el", Name: "L2 EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}},
-	})
+	}, "op-up-minimal-test", "/tmp/op-up-minimal-test.log")
 	require.NoError(t, err)
 	defer server.Close()
 
@@ -278,6 +328,7 @@ func TestControlCLIAliasesAndUnknownService(t *testing.T) {
 		err := run(ctx, []string{"op-up", "control", alias, "--dir", dir, "--session", server.session.ID}, &stdout, io.Discard)
 		require.NoError(t, err)
 		require.Contains(t, stdout.String(), "Session: "+server.session.ID)
+		require.Contains(t, stdout.String(), "Logs: /tmp/op-up-minimal-test.log")
 		require.Contains(t, stdout.String(), "l2-el")
 	}
 
@@ -293,7 +344,7 @@ func TestSelectControlSessionDefaultsToNewestLiveSession(t *testing.T) {
 	defer oldCancel()
 	oldServer, err := newControlServer(oldCtx, opUpConfig{Dir: dir}, &devnetPreset{Name: "minimal"}, []*controlledService{
 		{ID: "l2-el", Name: "L2 EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}},
-	})
+	}, "op-up-minimal-old", "/tmp/op-up-minimal-old.log")
 	require.NoError(t, err)
 	defer oldServer.Close()
 
@@ -301,7 +352,7 @@ func TestSelectControlSessionDefaultsToNewestLiveSession(t *testing.T) {
 	defer newCancel()
 	newServer, err := newControlServer(newCtx, opUpConfig{Dir: dir}, &devnetPreset{Name: "interop"}, []*controlledService{
 		{ID: "l2a-el", Name: "L2A EL", Kind: "EL", Control: &fakeControlledLifecycle{running: true}},
-	})
+	}, "op-up-interop-new", "/tmp/op-up-interop-new.log")
 	require.NoError(t, err)
 	defer newServer.Close()
 
