@@ -22,6 +22,8 @@ RUN apt-get update \
       clang \
       llvm-dev \
       libclang-dev \
+      mold \
+ && apt clean \
  && rm -rf /var/lib/apt/lists/*
 
 # Install sccache (statically linked musl build works on glibc cimg/base).
