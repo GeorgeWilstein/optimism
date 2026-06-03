@@ -1,23 +1,189 @@
 ---
 title: "SDM: Sequencer Defined Metering"
-description: "Technical guide for chain operators on working with SDM"
+description: "Technical guide for chain operators on enabling and operating Sequencer Defined Metering (SDM)."
 ---
 
-This guide show chain operators how to configure a sequencer to enable the use of SDM.  Specifically we will show
-how to enable fee rebates for prewarmed addresses, contracts and more.
+This guide shows chain operators how to enable and operate **Sequencer Defined Metering (SDM)**.
+SDM lets a block builder rebate the gas premium that transactions normally pay for "cold"
+state access whenever a later transaction in the same block touches state that an earlier
+transaction already touched.
 
 ## Overview
 
+Under standard EVM rules ([EIP-2929](https://eips.ethereum.org/EIPS/eip-2929)), every
+transaction starts with a "cold" view of state. The first access to an account or storage
+slot pays a high cold-access cost; subsequent accesses *within the same transaction* are
+"warm" and pay much less. That warming is discarded at the end of each transaction, so the
+next transaction in the block pays the cold cost all over again — even when it touches
+exactly the same accounts and slots.
 
+SDM extends warming to **block scope**. Once any transaction in a block has accessed an
+account or storage slot, every later transaction in that same block is rebated the
+difference between the cold and warm cost when it accesses the same account or slot. This
+makes blocks that repeatedly touch shared state — popular contracts, shared routers,
+oracles, token contracts — cheaper to execute, and lets the sequencer pass those savings on
+to users.
 
+The rebates are computed deterministically by the execution engine and recorded in a special
+**PostExec transaction** appended to every SDM-active block. Verifiers re-derive the same
+rebates from the same block, so SDM is a consensus-level feature, not a local pricing policy.
+
+### Rebate amounts
+
+The rebate equals the cold/warm cost delta for each kind of re-access:
+
+| Re-access within the same block            | Rebate (gas) |
+| :------------------------------------------ | :----------: |
+| Account already touched by an earlier tx    | 2500         |
+| `SLOAD` of a slot already read in the block | 2000         |
+| `SSTORE` to a slot already touched          | 2100         |
+
+A slot or account only needs to be warmed **once** per block; every later transaction that
+touches it is rebated. Intrinsic warming — access-list entries, precompiles, and a
+transaction's own caller and recipient — does not earn rebates. Unlike the standard
+[EIP-3529](https://eips.ethereum.org/EIPS/eip-3529) refund, SDM rebates are **not** capped at
+a fraction of gas used.
+
+### How rebates are recorded
+
+For each SDM-active block the builder appends a single **PostExec transaction** (transaction
+type `0x7D`) as the **last** transaction in the block. It is non-executable — zero gas, zero
+value, zero nonce, no signature, sent from the zero address — and carries an RLP-encoded
+payload listing the per-transaction rebate for every transaction in the block.
+
+Each transaction receipt gains an `opGasRefund` field with that transaction's rebate. The
+receipt's `gasUsed` remains canonical (the amount actually charged); the raw, pre-rebate gas
+is `gasUsed + opGasRefund`.
+
+### The two gates
+
+A builder produces PostExec transactions only when **both** of the following are true:
+
+1. **Protocol gate** — SDM is active at the block's timestamp. SDM rides the **Interop**
+   hardfork: it is active for any block whose timestamp is at or after the chain's Interop
+   activation. This is a consensus rule shared by every node, enforced independently by
+   op-node derivation and execution-engine block validation.
+2. **Operator gate** — the operator has explicitly opted in on the builder via the
+   `admin_setSdmPostExecOptIn` RPC. This lets you control whether *your* sequencer produces
+   PostExec transactions, even on a chain where the protocol gate is already open.
+
+Verifier nodes do **not** opt in. They accept and re-derive PostExec transactions purely by
+the protocol consensus rule.
+
+<Info>
+  The operator gate is **in-memory** on op-reth and op-rbuilder and starts **disabled on
+  every process boot**. You must re-issue `admin_setSdmPostExecOptIn` after each restart of
+  those processes. op-node persists its opt-in across restarts.
+</Info>
 
 ## Before you begin
 
-Make sure your version of op-reth supports SDM. SDM is supported since version TODO.  To see which version you are running, you can run
+SDM requires:
 
-  op-reth --version
+* A chain with the **Interop** hardfork scheduled or already active. Without it the protocol
+  gate never opens and no PostExec transactions are produced regardless of the operator gate.
+* A build of your sequencer's execution client — **op-reth** (and **op-rbuilder** if you run
+  Flashblocks) — and **op-node** that supports SDM. SDM was introduced in
+  [PR #20738](https://github.com/ethereum-optimism/optimism/pull/20738) and ships in the
+  releases that follow **op-reth `v2.3.0`** and **op-node `v1.19.0`**.
 
-You can update
+Check your client version:
 
+```bash
+op-reth --version
+```
 
-### References
+The most reliable check is capability detection: if the `admin_sdmStatus` RPC method (below)
+is missing, your build predates SDM and you need to upgrade.
+
+## Enabling SDM
+
+Opt in on **every** block-building component you run. Each component tracks its own gate:
+
+* **op-node** (the sequencer's consensus client)
+* **op-reth** (the sequencer's execution client / payload builder)
+* **op-rbuilder** (only if you run [Flashblocks](/chain-operators/guides/features/flashblocks-guide))
+
+Verifier nodes need no action.
+
+### Opt in via the admin RPC
+
+Call `admin_setSdmPostExecOptIn` with `true` on each component's admin RPC endpoint:
+
+```bash title="Enable SDM on a component"
+curl -X POST <ADMIN_RPC_URL> \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"admin_setSdmPostExecOptIn","params":[true],"id":1}'
+```
+
+The change takes effect on the next block the component builds. Pass `false` to opt back out.
+
+<Warning>
+  Because the op-reth and op-rbuilder opt-in is not persisted, fold the
+  `admin_setSdmPostExecOptIn` call into your startup automation (for example, a post-start
+  hook or your process supervisor) so SDM is re-enabled after every restart and after a
+  Flashblocks leader failover.
+</Warning>
+
+### Verify the configuration
+
+Query `admin_sdmStatus` on each component. With no parameter it evaluates the protocol gate
+against the current wall-clock time; pass a Unix timestamp to check a specific time (for
+example, to confirm what will happen after a scheduled Interop activation):
+
+```bash title="Check SDM status"
+curl -X POST <ADMIN_RPC_URL> \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","method":"admin_sdmStatus","params":[],"id":1}'
+```
+
+The response reports both gates and their AND:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "postExecOptIn": true,
+    "protocolActive": true,
+    "effective": true,
+    "activationTime": 1735689600
+  }
+}
+```
+
+| Field            | Meaning                                                                              |
+| :--------------- | :----------------------------------------------------------------------------------- |
+| `postExecOptIn`  | Whether the operator gate is open (you called `admin_setSdmPostExecOptIn(true)`).     |
+| `protocolActive` | Whether SDM is active at the queried timestamp per the chain's Interop activation.    |
+| `effective`      | `postExecOptIn && protocolActive` — whether PostExec transactions will be produced.   |
+| `activationTime` | Interop activation timestamp, if scheduled; omitted when already active or unset.     |
+
+SDM is live once `effective` is `true` on every block-building component.
+
+### Confirm rebates in produced blocks
+
+After enabling SDM, fetch a transaction receipt and check for the `opGasRefund` field, which
+is present only when the block contains a PostExec transaction:
+
+```bash title="Inspect a receipt"
+cast receipt <TX_HASH> --rpc-url <RPC_URL> --json | jq '.opGasRefund'
+```
+
+You can also confirm that the last transaction in a recent block is the PostExec transaction
+(type `0x7D`).
+
+## Flashblocks considerations
+
+If you run [Flashblocks](/chain-operators/guides/features/flashblocks-guide), op-rbuilder
+publishes the PostExec transaction in a dedicated flashblock field rather than alongside the
+regular transactions, and `rollup-boost` materializes it into the final sealed block. You
+still need to opt op-rbuilder in via `admin_setSdmPostExecOptIn`, and — because the flag is
+in-memory and only the leader builds blocks — re-issue it on each instance after restarts and
+leader changes.
+
+## References
+
+* [EIP-2929: Gas cost increases for state access opcodes](https://eips.ethereum.org/EIPS/eip-2929)
+* [EIP-3529: Reduction in refunds](https://eips.ethereum.org/EIPS/eip-3529)
+* [Flashblocks: A Guide for Chain Operators](/chain-operators/guides/features/flashblocks-guide)
