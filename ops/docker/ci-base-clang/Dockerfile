@@ -22,9 +22,9 @@ RUN apt-get update \
       clang \
       llvm-dev \
       libclang-dev \
-      mold \
       libsqlite3-dev \
       libtss2-dev \
+      mold \
  && apt clean \
  && rm -rf /var/lib/apt/lists/*
 
