@@ -601,12 +601,8 @@ contract L1CrossDomainMessenger_Uncategorized_Test is L1CrossDomainMessenger_Tes
         // Skip if this is a fork test, won't work.
         skipIfForkTest("L2CrossDomainMessenger doesn't exist on L1 in forked test");
 
-        // Using smaller uint so the fuzzer doesn't give as many massive values that get bounded.
-        // TODO: Known issue, messages above 34k can actually OOG on the receiving side if the
-        // target uses all available gas. Can be resolved by capping data sizes on the XDM or by
-        // increasing the amount of available relay gas to ~100k. If increasing relay gas, should
-        // have the relay gas only increase when the calldata size is large to avoid disrupting
-        // in-flight L2 -> L1 messages.
+        // Keep the fuzz input bounded so the test remains fast. Near-max payloads are covered by a
+        // deterministic regression test below.
         _messageLength = uint24(bound(_messageLength, 0, 34_000));
 
         // Need more than 500 since GasBurner requires it.
@@ -666,6 +662,54 @@ contract L1CrossDomainMessenger_Uncategorized_Test is L1CrossDomainMessenger_Tes
         assertTrue(success, "L2CrossDomainMessenger call should not fail");
 
         // Message should either be in the failed or successful messages mapping.
+        bool inFailedMessages = l2CrossDomainMessenger.failedMessages(keccak256(encoded));
+        bool inSuccessfulMessages = l2CrossDomainMessenger.successfulMessages(keccak256(encoded));
+        assertTrue(
+            inFailedMessages || inSuccessfulMessages, "message should be in either failed or successful messages"
+        );
+    }
+
+    /// @notice Tests that `relayMessage` has enough base gas to finish when relaying a near-max
+    ///         L1 => L2 payload to a target that consumes all forwarded gas.
+    function test_relayMessage_baseGasSufficient_nearMaxPayloadAllGasTarget_succeeds() external {
+        skipIfForkTest("L2CrossDomainMessenger doesn't exist on L1 in forked test");
+
+        uint32 minGasLimit = 50_000;
+        bytes memory message = new bytes(119_744);
+        for (uint256 i = 0; i < message.length; i++) {
+            message[i] = 0x01;
+        }
+
+        uint64 baseGas = l1CrossDomainMessenger.baseGas(message, minGasLimit);
+        address target = address(new GasBurner(type(uint32).max));
+        bytes memory encoded = Encoding.encodeCrossDomainMessage(
+            Encoding.encodeVersionedNonce(0, 1), alice, target, 0, minGasLimit, message
+        );
+
+        // This is the largest 32-byte-aligned user message that fits under the portal's 120k
+        // calldata cap once encoded as relayMessage(uint256,address,address,uint256,uint256,bytes).
+        assertLe(encoded.length, 120_000);
+        assertGt(encoded.length, 119_900);
+
+        uint256 zeroBytesInCalldata = 0;
+        uint256 nonzeroBytesInCalldata = 0;
+        for (uint256 i = 0; i < encoded.length; i++) {
+            if (encoded[i] != bytes1(0)) {
+                nonzeroBytesInCalldata++;
+            } else {
+                zeroBytesInCalldata++;
+            }
+        }
+
+        // Actual gas on L2 is the deposited gas limit minus L2 intrinsic gas.
+        uint256 gasSupplied = baseGas - (21_000 + ((zeroBytesInCalldata + nonzeroBytesInCalldata * 4) * 4));
+
+        address caller = AddressAliasHelper.applyL1ToL2Alias(address(l1CrossDomainMessenger));
+        vm.prank(caller);
+
+        (bool success,) = address(l2CrossDomainMessenger).call{ gas: gasSupplied }(encoded);
+        assertTrue(success, "L2CrossDomainMessenger call should not fail");
+
         bool inFailedMessages = l2CrossDomainMessenger.failedMessages(keccak256(encoded));
         bool inSuccessfulMessages = l2CrossDomainMessenger.successfulMessages(keccak256(encoded));
         assertTrue(
